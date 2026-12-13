@@ -18,6 +18,7 @@ from .config import BACKTEST_SEASONS, FIRST_PBP_SEASON, N_SIMS_BACKTEST, OUTPUT
 from .injuries import norm_name
 from .margin_dist import fit_dists
 from .ratings import week_index
+from .weekly import game_seed
 
 STATS = {"passing_yards": ("QB", None), "rushing_yards": (None, "carries"), "receiving_yards": (None, "targets"),
          "receptions": (None, "targets"), "anytime_td": (None, None)}
@@ -69,7 +70,7 @@ def run(game_preds, seasons=BACKTEST_SEASONS, n_sims=N_SIMS_BACKTEST, max_games=
                                                                  rw[rw["team"] == team]["gsis_id"].tolist())
                     ctx[f"{side}_volume"] = P.team_volume(tw, team, cut, season)
                     ctx[f"{side}_def"] = dfac
-                sims = P.simulate_game(ctx, lp, mdist, tdist, n=n_sims, seed=int(cut))
+                sims = P.simulate_game(ctx, lp, mdist, tdist, n=n_sims, seed=game_seed(g["game_id"]))
                 actual = pw[pw["game_id"] == g["game_id"]].set_index("player_id")
                 # add zero rows for players who were on the field but recorded no stats
                 for side in ["home", "away"]:

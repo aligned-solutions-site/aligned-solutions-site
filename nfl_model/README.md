@@ -57,6 +57,27 @@ Open the `.html` file in any browser. Free Odds API tier = 500 credits/month; on
 - **Flag**: EDGE ≥ +3 pts and model ≥ 55%. **Strong**: EDGE ≥ +6, model ≥ 65%, AND that probability band
   was proven in the backtest (100+ bets, hit rate within 3 pts of prediction).
 
+## The weekly page (`output/week_YYYY_WW.html` + `.csv`)
+
+One file that opens in any browser, phone included, even offline. Dark mode.
+- **Banner at the top** tells you honestly whether the backtest found an edge. Right now it says NO EDGE FOUND.
+- **Sections** for 1pm ET, 4pm ET, prime time and other windows. Division games are tagged, and one checkbox hides them.
+- **Each row** shows line, odds, break-even %, model %, edge, confidence band (✅ proven / ❌ not), status, and stake.
+  **Tap a row** to see the top 3 reasons in plain English and every step of the math, including the Kelly stake.
+- **Status:** PASS (doesn't meet the rules) · LEAN (meets the rules but no validated edge, $0 stake) · BET / STRONG
+  (only once validation passes) · **TO VERIFY** (something couldn't be fetched, so it's excluded). TO VERIFY means:
+  - no live sportsbook price,
+  - this week's injury report isn't out,
+  - or an outdoor total has no weather forecast.
+- **Stakes:** quarter-Kelly, capped at 2% of the bankroll you type in (the page remembers it). Parlays are capped at 1%.
+  Anything that isn't a validated BET gets $0.
+- **Parlay builder:** tap + on rows. It shows the true chance from the same simulations (same-game legs move
+  together), the "if independent" number for comparison, payout, profit-boost math, break-even, expected value in
+  dollars, and the suggested stake.
+- **Season tracker:** every flagged pick at the first price seen, its result, running ROI and running CLV
+  (filled in by `python run_weekly.py --grade`).
+- **The CSV** has the same rows, sorted by edge, for spreadsheets.
+
 ## The four gates
 
 1. **No leakage**: every feature for a game uses only data from before that game's week. The backtest trains on
