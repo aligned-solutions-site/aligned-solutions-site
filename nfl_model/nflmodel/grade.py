@@ -25,7 +25,12 @@ def run():
     season = data.current_season()
     mdist, tdist = fit_dists(sched.reset_index(), season + 1)
     ps = data.player_stats([season], refresh=True)
-    ps = ps.assign(anytime_td=((ps["rushing_tds"].fillna(0) + ps["receiving_tds"].fillna(0)) > 0).astype(float))
+    ps = ps.assign(td_count=ps["rushing_tds"].fillna(0) + ps["receiving_tds"].fillna(0))
+    ps = ps.assign(anytime_td=(ps["td_count"] > 0).astype(float))
+    pbp = data.pbp([season], refresh=True)
+    tdp = pbp[pbp["touchdown"].eq(1) & pbp["td_player_id"].notna() & ~pbp["two_point_attempt"].eq(1)]
+    first = tdp.groupby("game_id")["td_player_id"].first()
+    ps = ps.assign(first_td=(ps["player_id"] == ps["game_id"].map(first)).astype(float))
     ps = ps.set_index(["game_id", "player_id"])
     lg["logged_ts"] = pd.to_datetime(lg["logged_at"], utc=True)
     n_new = 0
@@ -59,9 +64,9 @@ def run():
             lg.at[i, "clv"] = fair_close - implied_prob(r["odds"])
         else:
             key = (r["game_id"], r["player_id"])
-            act = float(ps.loc[key, r["stat"]]) if key in ps.index else 0.0
-            if key not in ps.index and r["stat"] != "anytime_td":
-                continue  # did not play: prop void
+            if key not in ps.index:
+                continue  # no stat line: treated as did-not-play, prop void (books void props for inactive players)
+            act = float(ps.loc[key, r["stat"]])
             line = r["total_line"]
             over = act > line
             lg.at[i, "won"] = float(over == (r["side"] == "over")) if act != line else np.nan

@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from . import data, evaluate as E, game_model as G, odds_api, props as P, weather
-from .config import CLV_MIN_BETS, N_SIMS, OUTPUT
+from .config import BOOK_NAMES, CLV_MIN_BETS, N_SIMS, OUTPUT
 from .features import MARGIN_FEATURES, TOTAL_FEATURES, add_weather_features, build_game_table
 from .injuries import latest_share_table, norm_name
 from .margin_dist import fit_dists
@@ -165,26 +165,21 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
     tg = tg.merge(target[["game_id", "kickoff"]], on="game_id")
 
     print("3/6  Getting market lines and weather ...")
-    key, book = odds_api.api_key(), odds_api.preferred_book()
+    key, books = odds_api.api_key(), odds_api.preferred_books()
+    book_label = " + ".join(BOOK_NAMES.get(b, b) for b in books)
     live = False
     line_source = "nflverse schedule consensus line (no Odds API key) — NOT a live sportsbook price"
     events = pd.DataFrame()
+    game_books = {}          # game_id -> {odds column: {book: odds}} at the displayed line
+    tg["live_line"] = False
     if key:
         try:
-            events = odds_api.fetch_game_odds(key, book)
-            cols = ["spread_line", "total_line", "home_moneyline", "away_moneyline", "home_spread_odds",
-                    "away_spread_odds", "over_odds", "under_odds"]
-            m = tg[["home_team", "away_team"]].merge(events, on=["home_team", "away_team"], how="left")
-            tg["live_line"] = m["spread_line"].notna().values
-            for c in cols:
-                if c in m:
-                    tg[c] = np.where(m[c].notna().values, m[c].values, np.nan)
+            events = odds_api.fetch_game_odds(key, books)
             live = True
-            line_source = f"The Odds API — {book} (live)"
+            line_source = f"The Odds API — {book_label} (live, best price shown)"
+            tg = apply_live_lines(tg, events, books, game_books)
         except Exception as e:
             line_source = f"nflverse consensus line (Odds API failed: {str(e)[:80]}) — NOT a live price"
-    if "live_line" not in tg:
-        tg["live_line"] = False
     wx = {}
     for i, r in tg.iterrows():
         w = weather.forecast_for_game(r["home_team"], r["gameday"], r["gametime"], r["roof"])
@@ -210,6 +205,7 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
     priced = G.price_games(tg[tg["spread_line"].notna() | tg["total_line"].notna()], mdist, tdist)
     bt = load_backtest()
     calib_g, calib_p = pd.DataFrame(bt["games"]["calibration"]), pd.DataFrame(bt["props"]["calibration"])
+    calib_s = pd.DataFrame(bt["props"].get("calibration_scoring") or bt["props"]["calibration"])
     gate_live_g, gate_live_p = live_clv_gate("game"), live_clv_gate("prop")
     games_edge = bool(bt["games"]["gate2"]["edge_found"] or gate_live_g["edge_found"])
     props_edge = bool(gate_live_p["edge_found"])
@@ -226,7 +222,7 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
     rost = rost[(rost["week"] == rost["week"].max()) & (rost["status"] == "ACT")]
     out_ids = set(inj_wk[inj_wk["report_status"].isin(["Out", "Doubtful"])]["gsis_id"])
 
-    games_payload, prop_rows, missing_props, mpy_rows, legs = [], [], [], [], {}
+    games_payload, prop_rows, missing_props, mpy_rows, legs, masks = [], [], [], [], {}, {}
     for _, r in tg.sort_values("kickoff").iterrows():
         gid, h, a = r["game_id"], r["home_team"], r["away_team"]
         ctx = {"home_team": h, "away_team": a, "final_margin": r["final_margin"], "final_total": r["final_total"],
@@ -294,7 +290,15 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
                 win = tot > T if s["side"] == "over" else tot < T
                 push = tot == T
                 line = T
-            legs[leg_id] = {"game": gid, "label": f"{s['pick']} ({_odds(s['odds'])})", "odds": none_if_nan(s["odds"]),
+            col = SIDE_COL[(mk, s["side"])]
+            bks = game_books.get(gid, {}).get(col, {}) if live else {}
+            masks[leg_id] = (win, push)
+            prim = game_books.get(gid, {}).get("_primary")
+            if prim:   # market's no-vig view from your main book only
+                other = SIDE_COL[(mk, {"home": "away", "away": "home", "over": "under", "under": "over"}[s["side"]])]
+                if pd.notna(prim.get(col)) and pd.notna(prim.get(other)):
+                    s["fair_prob"] = no_vig_pair(prim[col], prim[other])[0]
+            legs[leg_id] = {"game": gid, "label": s["pick"], "odds": none_if_nan(s["odds"]), "books": bks,
                             "w": bits(win), "p": bits(push)}
             p_over_raw, p_push = (mdist.prob_over(r["final_margin"], s["spread_line"]) if mk == "spread" else
                                   mdist.prob_over(r["final_margin"], 0) if mk == "moneyline" else
@@ -302,11 +306,14 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
             k, full = kelly(s["model_prob"], s["odds"], SINGLE_CAP) if pd.notna(s["odds"]) else (0.0, 0.0)
             sides.append({
                 "leg": leg_id, "kind": "game", "market": mk, "pick": s["pick"], "line": line, "odds": none_if_nan(s["odds"]),
+                "books": bks, "book": BOOK_NAMES.get(best_book(bks), "") if bks else "",
                 "breakeven": none_if_nan(s["breakeven"]), "fair": none_if_nan(s["fair_prob"]), "model": s["model_prob"],
                 "edge": none_if_nan(s["edge"]), "band": band, "proven": proven, "status": status,
                 "kelly": k if status in ("BET", "STRONG") else 0.0, "kelly_if_valid": k, "kelly_full": full,
                 "reasons": t_reasons if mk == "total" else m_reasons,
-                "math": game_math(s, r, mk, w_m, w_t, p_over_raw, p_push, band, proven),
+                "math": ([("Prices: " + ", ".join(f"{BOOK_NAMES.get(b, b)} {_odds(o)}" for b, o in bks.items())
+                            + f" → best is {BOOK_NAMES.get(best_book(bks), '')}")] if bks else [])
+                        + game_math(s, r, mk, w_m, w_t, p_over_raw, p_push, band, proven),
             })
         games_payload.append({
             "id": gid, "slot": slot_of(r["kickoff"]), "kickoff": r["kickoff"].strftime("%a %b %d, %-I:%M %p ET"),
@@ -323,7 +330,7 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
             ev = events[(events["home_team"] == h) & (events["away_team"] == a)]
             if len(ev):
                 try:
-                    lines = odds_api.fetch_props(key, ev.iloc[0]["event_id"], book)
+                    lines = odds_api.fetch_props(key, ev.iloc[0]["event_id"], books)
                 except Exception as e:
                     print(f"     props unavailable for {a}@{h}: {str(e)[:60]}")
         names = {}
@@ -337,54 +344,66 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
             if pid == "meta" or pid not in names:
                 continue
             nm, pos, team, prof, opp = names[pid]
+            scorer = st.get("anytime_td", np.zeros(1)).mean() >= 0.05
             for stat, arr in st.items():
-                if stat not in ("passing_yards", "rushing_yards", "receiving_yards", "receptions", "anytime_td"):
+                if stat not in STAT_NAMES:
                     continue
                 mean = float(np.mean(arr))
-                if (stat == "anytime_td" and mean < 0.08) or (stat == "receptions" and mean < 1.5) or \
+                if (stat in SCORING and not scorer) or (stat == "receptions" and mean < 1.5) or \
                         (stat.endswith("yards") and mean < 15):
                     continue
                 base = {"game_id": gid, "game": f"{a} @ {h}", "slot": slot_of(r["kickoff"]), "div": bool(r["div_game"] == 1),
                         "player": nm, "pos": pos, "team": team, "stat": stat, "proj_mean": mean,
                         "proj_median": float(np.median(arr)), "p10": float(np.percentile(arr, 10)),
                         "p90": float(np.percentile(arr, 90))}
-                ln = lines[(lines["player_key"] == norm_name(nm)) & (lines["stat"] == stat)] if len(lines) else lines
-                if not len(ln):
+                if stat in SCORING:
+                    base.update({"p_anytime": float(st["anytime_td"].mean()), "p_first": float(st.get("first_td", np.zeros(1)).mean()),
+                                 "p_two": float((st["td_count"] >= 2).mean())})
+                mine = lines[(lines["player_key"] == norm_name(nm)) & (lines["stat"] == stat)] if len(lines) else lines
+                if stat == "td_count" and len(mine):
+                    mine = mine[mine["line"] == 1.5]          # 0.5 is the same bet as anytime TD
+                if not len(mine):
+                    if stat != "anytime_td" and stat in SCORING:
+                        continue                               # one scoring row (anytime) is listed below instead
                     missing_props.append({**base, "reason": "no posted line — skipped" if live else
                                           "no live odds (no Odds API key) — skipped"})
                     continue
-                ln = ln.iloc[0]
-                v = arr if stat == "anytime_td" else np.round(arr, 0)
-                over_m, push_m = v > ln["line"], v == ln["line"]
-                p_push = float(push_m.mean())
-                p_over = float(over_m.mean()) / (1 - p_push) if p_push < 1 else 0.5
-                fo, fu = (no_vig_pair(ln["over_odds"], ln["under_odds"])
-                          if pd.notna(ln.get("under_odds")) and pd.notna(ln.get("over_odds")) else (np.nan, np.nan))
-                reasons = prop_reasons(stat, prof, dfac, opp, r, team == h, lp)
-                for side, p, odds, fair in [("over", p_over, ln.get("over_odds"), fo), ("under", 1 - p_over, ln.get("under_odds"), fu)]:
-                    if odds is None or pd.isna(odds):
-                        continue
-                    label = ("Yes" if side == "over" else "No") if stat == "anytime_td" else f"{side.title()} {ln['line']:g}"
-                    leg_id = f"{gid}|{pid}|{stat}|{side}"
-                    win = over_m if side == "over" else (~over_m & ~push_m)
-                    pick = f"{nm} {STAT_NAMES[stat]} {label}"
-                    legs[leg_id] = {"game": gid, "label": f"{pick} ({_odds(odds)})", "odds": float(odds),
-                                    "w": bits(win), "p": bits(push_m)}
-                    be = float(implied_prob(odds))
-                    edge = p - be
-                    flag = edge >= 0.03 and p >= 0.55
-                    band, proven = band_of(p, calib_p)
-                    strong = flag and edge >= 0.06 and p >= 0.65 and proven and props_edge
-                    status = ("STRONG" if strong else ("BET" if props_edge else "LEAN")) if flag else "PASS"
-                    if flag and not inj_ok:
-                        status = "TO VERIFY"
-                    k, full = kelly(p, odds, SINGLE_CAP)
-                    prop_rows.append({**base, "leg": leg_id, "kind": "prop", "market": STAT_NAMES[stat], "pick": pick,
-                                      "line": float(ln["line"]), "odds": float(odds), "breakeven": be,
-                                      "fair": none_if_nan(fair), "model": p, "edge": edge, "band": band, "proven": proven,
-                                      "status": status, "kelly": k if status in ("BET", "STRONG") else 0.0,
-                                      "kelly_if_valid": k, "kelly_full": full, "reasons": reasons, "book": ln["book"],
-                                      "math": prop_math(stat, ln, side, p, p_push, odds, fair, n_sims, band, proven)})
+                for _, ln in best_prop_prices(mine, books).iterrows():
+                    v = arr if stat in SCORING else np.round(arr, 0)
+                    over_m, push_m = v > ln["line"], v == ln["line"]
+                    p_push = float(push_m.mean())
+                    p_over = float(over_m.mean()) / (1 - p_push) if p_push < 1 else 0.5
+                    fo, fu = ln["fair_over"], ln["fair_under"]
+                    reasons = prop_reasons(stat, prof, dfac, opp, r, team == h, lp)
+                    calib_use = calib_s if stat in SCORING else calib_p
+                    for side, p, odds, fair, bk, bks in [
+                            ("over", p_over, ln["over_odds"], fo, ln["over_book"], ln["over_books"]),
+                            ("under", 1 - p_over, ln["under_odds"], fu, ln["under_book"], ln["under_books"])]:
+                        if odds is None or pd.isna(odds):
+                            continue
+                        pick = f"{nm} {prop_label(stat, side, ln['line'])}"
+                        leg_id = f"{gid}|{pid}|{stat}|{side}|{ln['line']:g}"
+                        win = over_m if side == "over" else (~over_m & ~push_m)
+                        masks[leg_id] = (win, push_m)
+                        legs[leg_id] = {"game": gid, "label": pick, "odds": float(odds), "books": bks,
+                                        "w": bits(win), "p": bits(push_m)}
+                        be = float(implied_prob(odds))
+                        edge = p - be
+                        flag = edge >= 0.03 and p >= 0.55
+                        band, proven = band_of(p, calib_use)
+                        strong = flag and edge >= 0.06 and p >= 0.65 and proven and props_edge
+                        status = ("STRONG" if strong else ("BET" if props_edge else "LEAN")) if flag else "PASS"
+                        if flag and not inj_ok:
+                            status = "TO VERIFY"
+                        k, full = kelly(p, odds, SINGLE_CAP)
+                        prop_rows.append({**base, "leg": leg_id, "kind": "prop", "market": STAT_NAMES[stat], "pick": pick,
+                                          "line": float(ln["line"]), "odds": float(odds), "breakeven": be,
+                                          "fair": none_if_nan(fair), "model": p, "edge": edge, "band": band,
+                                          "proven": proven, "status": status,
+                                          "kelly": k if status in ("BET", "STRONG") else 0.0, "kelly_if_valid": k,
+                                          "kelly_full": full, "reasons": reasons, "book": BOOK_NAMES.get(bk, bk),
+                                          "books": bks,
+                                          "math": prop_math(stat, ln, side, p, p_push, odds, fair, n_sims, band, proven, bk, bks)})
         qbs = [pid for pid in sims if pid != "meta" and pid in names and names[pid][1] == "QB" and "passing_yards" in sims[pid]]
         if len(qbs) == 2:
             x, y = qbs
@@ -398,8 +417,16 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
               "generated": dt.datetime.now(ET).strftime("%a %b %d %Y, %-I:%M %p ET"), "n_sims": n_sims,
               "parlay_sims": min(PARLAY_SIMS, n_sims), "kelly_fraction": KELLY_FRACTION,
               "single_cap": SINGLE_CAP, "parlay_cap": PARLAY_CAP}
+    all_rows = [dict(x, game_label=f"{g['away']} @ {g['home']}") for g in games_payload for x in g["sides"]] + \
+               [dict(x, game_label=x["game"]) for x in prop_rows]
+    slips = build_slips(all_rows, masks, books if live else [], n_sims)
+    status["books"] = [BOOK_NAMES.get(b, b) for b in books]
+    status["book_keys"] = books
+    status["api_notes"] = list(dict.fromkeys(odds_api.NOTES))
+    status["bottom_line"] = bottom_line(status, games_payload, prop_rows, missing_props, slips)
     from .page import render, tracker_rows
     payload = {"status": status, "games": games_payload, "props": prop_rows, "missing_props": missing_props,
+               "slips": slips,
                "most_pass_yds": mpy_rows, "legs": legs, "backtest": backtest_summary(bt), "tracker": tracker_rows()}
     html_path = OUTPUT / f"week_{season}_{week:02d}.html"
     html_path.write_text(render(payload))
@@ -412,7 +439,82 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
 
 
 STAT_NAMES = {"passing_yards": "pass yds", "rushing_yards": "rush yds", "receiving_yards": "rec yds",
-              "receptions": "receptions", "anytime_td": "anytime TD"}
+              "receptions": "receptions", "anytime_td": "anytime TD", "first_td": "first TD scorer",
+              "td_count": "2+ TDs"}
+SCORING = {"anytime_td", "first_td", "td_count"}
+SIDE_COL = {("spread", "home"): "home_spread_odds", ("spread", "away"): "away_spread_odds",
+            ("moneyline", "home"): "home_moneyline", ("moneyline", "away"): "away_moneyline",
+            ("total", "over"): "over_odds", ("total", "under"): "under_odds"}
+
+
+def prop_label(stat, side, line):
+    yes = side == "over"
+    if stat == "anytime_td":
+        return "to score a TD" if yes else "NOT to score a TD"
+    if stat == "first_td":
+        return "to score the FIRST TD of the game" if yes else "NOT to score the first TD"
+    if stat == "td_count":
+        return "to score 2+ TDs" if yes else "NOT to score 2+ TDs"
+    return f"{STAT_NAMES[stat]} {side.title()} {line:g}"
+
+
+def best_book(bks):
+    return max(bks, key=lambda b: float(profit_per_unit(bks[b]))) if bks else None
+
+
+def apply_live_lines(tg, events, books, game_books):
+    """Use your first-listed book's line as THE line for each game; for each side take the best price among
+    your books that hang that same line. Returns tg with live columns (NaN where no book has the game)."""
+    tg = tg.copy()
+    cols = ["spread_line", "total_line", "home_moneyline", "away_moneyline", "home_spread_odds", "away_spread_odds",
+            "over_odds", "under_odds"]
+    for c in cols:
+        tg[c] = np.nan
+    order = {b: i for i, b in enumerate(books)}
+    for i, r in tg.iterrows():
+        ev = events[(events["home_team"] == r["home_team"]) & (events["away_team"] == r["away_team"])]
+        if ev.empty:
+            continue
+        ev = ev.assign(o=ev["book"].map(order)).sort_values("o")
+        prim = ev.iloc[0]
+        tg.at[i, "live_line"] = pd.notna(prim.get("spread_line"))
+        tg.at[i, "spread_line"], tg.at[i, "total_line"] = prim.get("spread_line"), prim.get("total_line")
+        gb = {}
+        for col, line_col in [("home_spread_odds", "spread_line"), ("away_spread_odds", "spread_line"),
+                              ("home_moneyline", None), ("away_moneyline", None),
+                              ("over_odds", "total_line"), ("under_odds", "total_line")]:
+            bks = {}
+            for _, e in ev.iterrows():
+                if col in e and pd.notna(e[col]) and (line_col is None or e.get(line_col) == prim.get(line_col)):
+                    bks[e["book"]] = float(e[col])
+            gb[col] = bks
+            bb = best_book(bks)
+            tg.at[i, col] = bks[bb] if bb else np.nan
+        # the market's own (no-vig) view comes from your main book alone, not from mixed books
+        gb["_primary"] = {c: prim.get(c) for c in cols}
+        game_books[r["game_id"]] = gb
+    return tg
+
+
+def best_prop_prices(mine, books):
+    """One row per line: best Over/Yes and Under/No price among your books at that same line, which book
+    has it, and the no-vig fair chance from your first-listed book that offers both sides."""
+    out = []
+    order = {b: i for i, b in enumerate(books)}
+    for line, grp in mine.groupby("line"):
+        grp = grp.assign(o=grp["book"].map(order)).sort_values("o")
+        row = {"line": float(line), "fair_over": np.nan, "fair_under": np.nan}
+        for side in ["over", "under"]:
+            bks = {r["book"]: float(r[f"{side}_odds"]) for _, r in grp.iterrows()
+                   if f"{side}_odds" in r and pd.notna(r[f"{side}_odds"])}
+            bb = best_book(bks)
+            row[f"{side}_odds"], row[f"{side}_book"], row[f"{side}_books"] = (bks[bb] if bb else np.nan), bb, bks
+        for _, r in grp.iterrows():
+            if pd.notna(r.get("over_odds")) and pd.notna(r.get("under_odds")):
+                row["fair_over"], row["fair_under"] = no_vig_pair(r["over_odds"], r["under_odds"])
+                break
+        out.append(row)
+    return pd.DataFrame(out)
 
 
 def none_if_nan(x):
@@ -467,12 +569,22 @@ def game_math(s, r, mk, w_m, w_t, p_over, p_push, band, proven):
     return lines
 
 
-def prop_math(stat, ln, side, p, p_push, odds, fair, n_sims, band, proven):
-    out = [_be_text(odds)]
+def prop_math(stat, ln, side, p, p_push, odds, fair, n_sims, band, proven, bk=None, bks=None):
+    out = []
+    if bks:
+        out.append("Prices: " + ", ".join(f"{BOOK_NAMES.get(b, b)} {_odds(o)}" for b, o in bks.items())
+                   + f" → best is {BOOK_NAMES.get(bk, bk)}")
+    out.append(_be_text(odds))
     if fair is not None and not pd.isna(fair):
         out.append(f"Market's own chance with vig removed = {fair:.2%}")
-    out.append(f"{n_sims:,} simulated games: {p:.2%} land on the {side} side of {ln['line']:g}"
-               + (f" after removing {p_push:.1%} exact landings (push)" if p_push else ""))
+    what = {"anytime_td": "he scores at least one TD", "first_td": "he scores the game's first TD",
+            "td_count": "he scores 2+ TDs"}.get(stat)
+    if what:
+        out.append(f"{n_sims:,} simulated games: {what} in {(p if side == 'over' else 1 - p):.2%} of them "
+                   "(TD order inside a game treated as random; defensive/special-teams TDs included)")
+    else:
+        out.append(f"{n_sims:,} simulated games: {p:.2%} land on the {side} side of {ln['line']:g}"
+                   + (f" after removing {p_push:.1%} exact landings (push)" if p_push else ""))
     out.append(f"Edge = {p:.2%} − {implied_prob(odds):.2%} = {(p - implied_prob(odds)) * 100:+.2f} pts")
     out.append(f"Confidence band {band}: {'proven' if proven else 'NOT proven'} in the props backtest (proxy lines)")
     return out
@@ -502,6 +614,7 @@ def backtest_summary(bt):
     return {"games_summary": bt["games"]["summary"], "games_calibration": bt["games"]["calibration"],
             "games_gate2": bt["games"]["gate2"], "games_brier": bt["games"]["brier"],
             "props_calibration": bt["props"]["calibration"], "props_by_stat": bt["props"]["by_stat"],
+            "props_scoring_calibration": bt["props"].get("calibration_scoring"),
             "most_pass_yds": bt["props"].get("most_pass_yds")}
 
 
@@ -575,3 +688,107 @@ def print_summary(status, games, props, missing):
     print(f" PROPS: {len(props)} priced sides, {len(fp)} meet the rules (leans only until live CLV proves an edge); "
           f"{len(missing)} projections skipped for missing lines.")
     print(bar)
+
+
+# ------------------------------------------------------------------ slips (plain English)
+TIERS = [
+    {"name": "Safest", "legs": 2, "min_p": 0.70, "need_plus": False,
+     "plain": "Two likely outcomes. Hits most weeks, pays small."},
+    {"name": "Moderate", "legs": 3, "min_p": 0.55, "need_plus": False,
+     "plain": "Three better-than-even picks. Hits about one week in three to five, pays around 5 to 6 times your stake."},
+    {"name": "Risky", "legs": 3, "min_p": 0.10, "need_plus": True,
+     "plain": "Includes one long shot (often a TD scorer) that breaks your 55% rule on purpose. Usually loses, pays big when it hits."},
+]
+
+
+def _dec(o):
+    return 1 + float(profit_per_unit(o))
+
+
+def slip_numbers(legs, masks, book, stake=10.0):
+    """True chance, payout and average result for one slip at one book, from the simulations."""
+    W = np.column_stack([masks[l["leg"]][0] for l in legs])
+    Pm = np.column_stack([masks[l["leg"]][1] for l in legs])
+    dec = np.array([_dec(l["books"][book]) for l in legs])
+    lost = (~W & ~Pm).any(axis=1)
+    mult = np.prod(np.where(W, dec, 1.0), axis=1)
+    any_win = W.any(axis=1)
+    profit = np.where(lost, -stake, np.where(any_win, stake * (mult - 1), 0.0))
+    p_all = float(W.all(axis=1).mean())
+    total_dec = float(np.prod(dec))
+    return {"p_all": p_all, "payout": stake * total_dec, "ev": float(profit.mean()), "dec": total_dec}
+
+
+def build_slips(rows, masks, books, n_sims, stake=10.0):
+    """One slip per tier, legs from DIFFERENT games (so the book pays a normal parlay, no same-game repricing),
+    every leg with positive edge at that book, data complete (not TO VERIFY). Shown only if the slip's average
+    result is positive. Built separately for each of your books; the better one is shown."""
+    out = []
+    for t in TIERS:
+        best = None
+        for book in books:
+            cands = []
+            for r in rows:
+                o = (r.get("books") or {}).get(book)
+                if o is None or r["status"] == "TO VERIFY" or r["leg"] not in masks:
+                    continue
+                edge = r["model"] - float(implied_prob(o))
+                if edge < 0.03:                       # your edge rule applies to every leg
+                    continue
+                cands.append({**r, "book_odds": o, "book_edge": edge})
+            regular = [c for c in cands if c["model"] >= max(0.55, t["min_p"])]   # your 55% rule
+            pick = []
+            if t["need_plus"]:
+                # the ONE exception: a long shot (+150 or longer) that clears the edge rule but not the 55% rule
+                longs = sorted([c for c in cands if _dec(c["book_odds"]) >= 2.5 and c["model"] >= 0.10],
+                               key=lambda c: -c["book_edge"])
+                if not longs:
+                    continue
+                pick = [longs[0]]
+            key = (lambda c: -c["model"]) if t["name"] == "Safest" else (lambda c: -c["book_edge"])
+            for c in sorted(regular, key=key):
+                if len(pick) >= t["legs"]:
+                    break
+                if all(c["leg"].split("|")[0] != q["leg"].split("|")[0] for q in pick):
+                    pick.append(c)
+            if len(pick) < t["legs"]:
+                continue
+            legs = [{"leg": c["leg"], "books": c["books"]} for c in pick]
+            num = slip_numbers(legs, masks, book, stake)
+            if num["ev"] <= 0:
+                continue
+            if best is None or num["ev"] > best["ev"]:
+                best = {**num, "book": BOOK_NAMES.get(book, book), "tier": t["name"], "plain": t["plain"],
+                        "legs": [{"leg": c["leg"], "pick": c["pick"], "game": c["game_label"], "odds": c["book_odds"],
+                                  "model": c["model"], "reason": (c["reasons"] or [""])[0], "status": c["status"]}
+                                 for c in pick]}
+        out.append(best or {"tier": t["name"], "plain": t["plain"], "empty": True,
+                            "why": ("No live FanDuel/Fanatics prices yet, so no slip can be priced."
+                                    if not books else "No combination of legs had a positive expected result at your books.")})
+    return out
+
+
+def bottom_line(st, games, props, missing, slips):
+    """The plain-English summary at the top of the page."""
+    lines = []
+    flagged_g = [s for g in games for s in g["sides"] if s["status"] != "PASS"]
+    flagged_p = [p for p in props if p["status"] != "PASS"]
+    if not st["games_edge"]:
+        lines.append("The model has NOT proven it can beat the sportsbooks. In 7 years of testing it did about as well "
+                     "as the closing line, not better. So nothing here is a real bet: every pick is a lean with a $0 "
+                     "suggested stake. If you play anything, treat it as entertainment money.")
+    if not st["live"]:
+        lines.append("No FanDuel or Fanatics prices were loaded (no Odds API key yet), so props and slips could not be "
+                     "priced and game lines are marked TO VERIFY.")
+    gaps = [abs(g["final_margin"] - g["spread"]) for g in games if g["final_margin"] is not None and g["spread"] is not None]
+    if gaps:
+        near = "match the market's lines on every game" if max(gaps) < 0.5 else \
+            f"are within {max(gaps):.1f} points of the market's lines on every game"
+        lines.append(f"Games: the model's final numbers {near}, because testing showed the market is the better "
+                     f"predictor. {len(flagged_g)} side(s) clear your rules (edge +3 or more and at least 55%).")
+    lines.append(f"Props: {len(props)} prices checked, {len(flagged_p)} clear your rules"
+                 + (f"; {len(missing)} players had no posted line and were skipped." if missing else "."))
+    real = [s for s in slips if not s.get("empty")]
+    lines.append(f"Slips: {len(real)} of 3 tiers found a combination the model thinks is worth more than it costs."
+                 if real else "Slips: none this week. Nothing combined into a slip the model thinks is worth the price.")
+    return lines

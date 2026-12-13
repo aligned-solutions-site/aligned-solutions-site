@@ -44,14 +44,25 @@ def test_parse_odds_api():
                                                {"name": "Chicago Bears", "price": -110, "point": 3.0}]},
                {"key": "totals", "outcomes": [{"name": "Over", "price": -105, "point": 47.5},
                                               {"name": "Under", "price": -115, "point": 47.5}]}]}]}]
-    df = odds_api.parse_game_odds(ev, "draftkings")
-    r = df.iloc[0]
+    ev[0]["bookmakers"].append({"key": "fanatics", "markets": [
+        {"key": "h2h", "outcomes": [{"name": "Buffalo Bills", "price": -140}, {"name": "Chicago Bears", "price": 125}]}]})
+    df = odds_api.parse_game_odds(ev, ["draftkings", "fanatics"])
+    assert set(df.book) == {"draftkings", "fanatics"}
+    assert df[df.book == "fanatics"].iloc[0].home_moneyline == -140
+    r = df[df.book == "draftkings"].iloc[0]
     assert r.home_team == "BUF" and r.spread_line == 3.0 and r.total_line == 47.5 and r.home_moneyline == -150
     pj = {"bookmakers": [{"key": "draftkings", "markets": [
         {"key": "player_pass_yds", "outcomes": [{"name": "Over", "description": "Josh Allen", "price": -115, "point": 244.5},
                                                 {"name": "Under", "description": "Josh Allen", "price": -105, "point": 244.5}]},
-        {"key": "player_anytime_td", "outcomes": [{"name": "Yes", "description": "James Cook III", "price": -140}]}]}]}
-    pr = odds_api.parse_props(pj, "draftkings")
+        {"key": "player_anytime_td", "outcomes": [{"name": "Yes", "description": "James Cook III", "price": -140}]},
+        {"key": "player_1st_td", "outcomes": [{"name": "Yes", "description": "James Cook III", "price": 550}]},
+        {"key": "player_tds_over", "outcomes": [{"name": "Over", "description": "James Cook III", "price": 400, "point": 1.5},
+                                                {"name": "Over", "description": "James Cook III", "price": -140, "point": 0.5}]}]}]}
+    pr = odds_api.parse_props(pj, ["draftkings"])
+    f = pr[pr.stat == "first_td"].iloc[0]
+    assert f.over_odds == 550 and f.line == 0.5
+    two = pr[(pr.stat == "td_count") & (pr.line == 1.5)].iloc[0]
+    assert two.over_odds == 400
     a = pr[pr.stat == "passing_yards"].iloc[0]
     assert a.line == 244.5 and a.over_odds == -115 and a.player_key == "joshallen"
     t = pr[pr.stat == "anytime_td"].iloc[0]
@@ -63,3 +74,20 @@ def test_parlay_uses_joint_sims():
             "wr": {"receiving_yards": np.array([100, 100, 30, 30.])}}
     legs = [("qb", "passing_yards", "over", 250.5), ("wr", "receiving_yards", "over", 70.5)]
     assert P.price_parlay(sims, legs) == 0.5          # independent pricing would say 0.25
+
+
+def test_best_price_and_slip_math():
+    from nflmodel.weekly import best_prop_prices, slip_numbers
+    mine = pd.DataFrame([{"book": "fanduel", "line": 64.5, "over_odds": -115, "under_odds": -105},
+                         {"book": "fanatics", "line": 64.5, "over_odds": -108, "under_odds": -112},
+                         {"book": "fanatics", "line": 62.5, "over_odds": -120, "under_odds": -100}])
+    b = best_prop_prices(mine, ["fanduel", "fanatics"]).set_index("line")
+    assert b.loc[64.5, "over_odds"] == -108 and b.loc[64.5, "over_book"] == "fanatics"
+    assert b.loc[64.5, "under_odds"] == -105 and b.loc[64.5, "under_book"] == "fanduel"
+    # fair price comes from the FIRST listed book only (FanDuel -115/-105)
+    assert abs(b.loc[64.5, "fair_over"] - om.no_vig_pair(-115, -105)[0]) < 1e-9
+    # two independent legs that each win half the time at +100: all-win 25%, $10 -> $40, EV $0
+    w1 = np.array([1, 1, 0, 0] * 250, bool); w2 = np.array([1, 0, 1, 0] * 250, bool); z = np.zeros(1000, bool)
+    masks = {"a": (w1, z), "b": (w2, z)}
+    n = slip_numbers([{"leg": "a", "books": {"fd": 100}}, {"leg": "b", "books": {"fd": 100}}], masks, "fd")
+    assert abs(n["p_all"] - 0.25) < 1e-9 and abs(n["payout"] - 40) < 1e-9 and abs(n["ev"]) < 1e-9

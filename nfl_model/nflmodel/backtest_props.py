@@ -21,7 +21,9 @@ from .ratings import week_index
 from .weekly import game_seed
 
 STATS = {"passing_yards": ("QB", None), "rushing_yards": (None, "carries"), "receiving_yards": (None, "targets"),
-         "receptions": (None, "targets"), "anytime_td": (None, None)}
+         "receptions": (None, "targets"), "anytime_td": (None, None), "td_count": (None, None), "first_td": (None, None)}
+SCORING = {"anytime_td", "td_count", "first_td"}
+FIXED_LINE = {"anytime_td": 0.5, "td_count": 1.5, "first_td": 0.5}   # scoring props: yes/no, and 2+ TDs
 
 
 def proxy_line(hist_vals):
@@ -35,7 +37,12 @@ def run(game_preds, seasons=BACKTEST_SEASONS, n_sims=N_SIMS_BACKTEST, max_games=
     seasons_all = list(range(FIRST_PBP_SEASON, max(seasons) + 1))
     pbp = data.pbp(seasons_all)
     pw = P.player_weeks(data.player_stats(seasons_all), pbp)
-    pw["anytime_td"] = ((pw["rushing_tds"] + pw["receiving_tds"]) > 0).astype(float)
+    pw["td_count"] = pw["rushing_tds"] + pw["receiving_tds"]
+    pw["anytime_td"] = (pw["td_count"] > 0).astype(float)
+    # first TD scorer of each game, straight from play order in play-by-play
+    tdp = pbp[pbp["touchdown"].eq(1) & pbp["td_player_id"].notna() & ~pbp["two_point_attempt"].eq(1)]
+    first = tdp.groupby("game_id")["td_player_id"].first()
+    pw["first_td"] = (pw["player_id"] == pw["game_id"].map(first)).astype(float)
     tw = P.team_weeks(pw, sched)
     inj = data.injuries(seasons_all)
     rost = data.rosters_weekly(seasons_all)
@@ -44,7 +51,8 @@ def run(game_preds, seasons=BACKTEST_SEASONS, n_sims=N_SIMS_BACKTEST, max_games=
     snaps = data.snap_counts(seasons_all)
     snaps = snaps[snaps["offense_snaps"] > 0]
     played = set(zip(snaps["game_id"], snaps["team"], snaps["player"].map(norm_name)))
-    stat_cols = ["passing_yards", "rushing_yards", "receiving_yards", "receptions", "anytime_td", "attempts"]
+    stat_cols = ["passing_yards", "rushing_yards", "receiving_yards", "receptions", "anytime_td", "td_count",
+                 "first_td", "attempts"]
     rows, mpy = [], []
     for season in seasons:
         lp = P.LeagueParams().fit(pw, tw, pbp, sched, season)
@@ -95,12 +103,16 @@ def run(game_preds, seasons=BACKTEST_SEASONS, n_sims=N_SIMS_BACKTEST, max_games=
                             continue
                         if stat in ("receiving_yards", "receptions") and np.mean(st.get("receptions", np.zeros(1))) < 1.5:
                             continue
-                        line = 0.5 if stat == "anytime_td" else proxy_line(hist[stat].values)
+                        line = FIXED_LINE[stat] if stat in SCORING else proxy_line(hist[stat].values)
                         if line is None:
                             continue
-                        p_over, _ = P.prob_over(arr, line)
+                        p_over = float(np.mean(arr > line)) if stat in SCORING else P.prob_over(arr, line)[0]
                         act = float(actual.loc[pid, stat])
-                        naive = (np.sum(hist[stat].values > line) + 2) / (len(hist) + 4)   # shrunk to 50%
+                        if stat in SCORING:   # player's own recent rate, shrunk toward the league-wide rate
+                            base = float((recent[stat] > line).mean())
+                            naive = (np.sum(hist[stat].values > line) + 4 * base) / (len(hist) + 4)
+                        else:                 # player's own recent rate, shrunk toward 50%
+                            naive = (np.sum(hist[stat].values > line) + 2) / (len(hist) + 4)
                         rows.append({"season": season, "week": week, "game_id": g["game_id"], "gameday": g["gameday"],
                                      "player_id": pid, "player": actual.loc[pid, "player_display_name"], "stat": stat,
                                      "line": line, "p_over": p_over, "naive_over": naive, "actual": act,
@@ -125,15 +137,21 @@ def evaluate(df, mpy):
     side_p = np.where(df["p_over"] >= 0.5, df["p_over"], 1 - df["p_over"])
     side_won = np.where(df["p_over"] >= 0.5, df["over"], 1 - df["over"])
     sides = df.assign(model_prob=side_p, won=side_won)
-    calib = E.calibration_table(sides)
+    yard = sides[~sides["stat"].isin(SCORING)]
+    calib = E.calibration_table(yard)
     E.calibration_chart(calib, OUTPUT / "calibration_props.png",
-                        "Prop model calibration vs proxy lines, 2019-2025")
+                        "Yardage/reception props vs proxy lines, 2019-2025")
+    # scoring props judged on their own. Both YES and NO sides are graded so long-shot YES prices are covered.
+    sc = df[df["stat"].isin(SCORING)]
+    both = pd.concat([sc.assign(model_prob=sc["p_over"], won=sc["over"]),
+                      sc.assign(model_prob=1 - sc["p_over"], won=1 - sc["over"])])
+    calib_sc = scoring_calibration(both)
     by_stat = []
     for stat, g in df.groupby("stat"):
         by_stat.append({"stat": stat, "props": len(g),
                         "model_brier": float(np.mean((g["p_over"] - g["over"]) ** 2)),
                         "naive_brier": float(np.mean((g["naive_over"] - g["over"]) ** 2)),
-                        "coin_brier": float(np.mean((0.5 - g["over"]) ** 2)) if stat != "anytime_td" else np.nan,
+                        "coin_brier": float(np.mean((0.5 - g["over"]) ** 2)) if stat not in SCORING else np.nan,
                         "avg_model_p_over": g["p_over"].mean(), "actual_over_rate": g["over"].mean()})
     mp = {}
     if len(mpy):
@@ -141,4 +159,22 @@ def evaluate(df, mpy):
               "coin_brier": 0.25,
               "hit_rate_when_model_60plus": float(mpy.loc[(mpy["p_home_more"] - 0.5).abs() >= 0.1].pipe(
                   lambda d: ((d["p_home_more"] > 0.5) == (d["home_more"] == 1)).mean()))}
-    return {"calibration": calib, "by_stat": pd.DataFrame(by_stat), "most_pass_yds": mp, "n": len(df)}
+    return {"calibration": calib, "calibration_scoring": calib_sc, "by_stat": pd.DataFrame(by_stat),
+            "most_pass_yds": mp, "n": len(df)}
+
+
+SCORING_BUCKETS = [(0.0, 0.05), (0.05, 0.10), (0.10, 0.20), (0.20, 0.35), (0.35, 0.50), (0.50, 0.65), (0.65, 0.80),
+                   (0.80, 0.90), (0.90, 1.01)]
+
+
+def scoring_calibration(both):
+    """Scoring props are mostly long shots (a 15% first-TD price), so they get finer probability bands.
+    Same rule: proven = 100+ props and actual within 3 points of predicted."""
+    rows = []
+    for lo, hi in SCORING_BUCKETS:
+        b = both[(both["model_prob"] >= lo) & (both["model_prob"] < hi)]
+        n = len(b)
+        pred, act = (b["model_prob"].mean(), b["won"].mean()) if n else (np.nan, np.nan)
+        rows.append({"bucket": f"{lo*100:.0f}-{min(hi,1)*100:.0f}%", "lo": lo, "hi": hi, "bets": n,
+                     "predicted": pred, "actual": act, "proven": bool(n >= 100 and abs(act - pred) <= 0.03)})
+    return pd.DataFrame(rows)

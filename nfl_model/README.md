@@ -11,7 +11,8 @@ backtest proves an edge**. Right now it does not: see "Current verdict" below.
    pip install -r requirements.txt
    ```
 3. Get a free key at https://the-odds-api.com, then copy `.env.example` to `.env` and paste the key in.
-   (Without a key the model still runs, using nflverse's lines, but it cannot price props.)
+   Prices come from **FanDuel and Fanatics** (set in `.env` as `ODDS_BOOKMAKERS=fanduel,fanatics`; first one = main book).
+   Without a key the model still runs on nflverse's lines, but it can't price props or slips.
 4. Optional, one time: download real game-day rain/snow for past games so the model can learn its effect:
    ```
    python run_backtest.py --backfill-weather
@@ -26,7 +27,8 @@ backtest proves an edge**. Right now it does not: see "Current verdict" below.
 | Sunday morning (optional) | `python run_weekly.py` | A second snapshot close to kickoff, so prop closing-line value can be measured |
 | Monday/Tuesday | `python run_weekly.py --grade` | Grades last week's logged picks and measures real closing-line value |
 
-Open the `.html` file in any browser. Free Odds API tier = 500 credits/month; one full run uses about 85.
+Open the `.html` file in any browser. Free Odds API tier = 500 credits/month. One full run uses about 115
+(3 for game lines + 7 prop markets per game), so you get about 4 full runs a month.
 
 ## What each piece does
 
@@ -74,6 +76,17 @@ One file that opens in any browser, phone included, even offline. Dark mode.
 - **Parlay builder:** tap + on rows. It shows the true chance from the same simulations (same-game legs move
   together), the "if independent" number for comparison, payout, profit-boost math, break-even, expected value in
   dollars, and the suggested stake.
+- **Your books:** each row shows the better price between FanDuel and Fanatics for that exact line. Tap a row to see
+  both prices. The market's own "fair" chance comes from your main book only.
+- **Scoring props:** anytime TD, first TD scorer, 2+ TDs. These come from the same simulated games: each team's TDs
+  follow its simulated points, and each TD goes to a player by red-zone share. First TD assumes the order of TDs
+  inside a game is random, and defensive/special-teams TDs are included. They have their own calibration bands.
+- **Slip ideas (Safest / Moderate / Risky):** each leg comes from a different game and is priced at ONE book, and
+  everything is explained in plain English ("hits about 6 in 10, $10 pays $26"). Every leg must clear your rules
+  (edge +3 or more, at least 55%). The one exception is the Risky slip, which allows one long shot (+150 or longer)
+  that only needs the +3 edge. A slip only appears if its average result is positive. While the model is unproven,
+  the suggested stake is $0.
+- **Plain-English bottom line** at the top, plus a "how to read this page" box.
 - **Season tracker:** every flagged pick at the first price seen, its result, running ROI and running CLV
   (filled in by `python run_weekly.py --grade`).
 - **The CSV** has the same rows, sorted by edge, for spreadsheets.

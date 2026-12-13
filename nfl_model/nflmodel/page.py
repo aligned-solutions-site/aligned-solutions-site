@@ -94,6 +94,13 @@ button.add.on{background:var(--blu);color:#04111f}button:disabled{opacity:.35;cu
 .x{background:none;border:none;color:var(--red);cursor:pointer;font-size:15px}
 img{max-width:100%;border-radius:8px;border:1px solid var(--line)}
 details>summary{cursor:pointer}
+.bl{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--yel);border-radius:10px;padding:10px 14px;margin:12px 0}
+.bl p{margin:6px 0}
+.slips{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px}
+.slip{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.slip h3{margin:0 0 4px}.slip.Safest{border-top:4px solid var(--grn)}.slip.Moderate{border-top:4px solid var(--yel)}.slip.Risky{border-top:4px solid var(--red)}
+.slip .big{font-size:15px;margin:6px 0}.slip ol{margin:6px 0 6px 18px;padding:0;font-size:13.5px}.slip li{margin:4px 0}
+select{background:#0d1117;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:5px}
 </style></head><body><main id="app"></main>
 <div id="parlay"><div class="inner" id="pbox"></div></div>
 <script id="data" type="application/json">__DATA__</script>
@@ -101,7 +108,10 @@ details>summary{cursor:pointer}
 const D = JSON.parse(document.getElementById('data').textContent);
 const S = D.status;
 const st = {bank: +(localStorage.getItem('nfl_bank')||1000), hideDiv: localStorage.getItem('nfl_hidediv')==='1',
-            onlyFlag: localStorage.getItem('nfl_onlyflag')==='1', legs: [], stake: 10, boost: 0, pOpen: false};
+            onlyFlag: localStorage.getItem('nfl_onlyflag')==='1', legs: [], stake: 10, boost: 0, pOpen: false,
+            book: (S.book_keys||[])[0] || null};
+const BOOKNAME = k => (S.books||[])[(S.book_keys||[]).indexOf(k)] || k;
+const legOdds = l => (l.books && Object.keys(l.books).length) ? (st.book? (l.books[st.book] ?? null) : null) : l.odds;
 const $ = s => document.querySelector(s);
 const pct = (x,d=1) => x==null? '—' : (x*100).toFixed(d)+'%';
 const odds = o => o==null? 'n/a' : (o>0?'+':'')+Math.round(o);
@@ -132,7 +142,7 @@ function sideRows(rows, showGame){
     const inP = st.legs.includes(r.leg);
     h += `<tr class="row ${r.status!=='PASS'?'flag':''}" onclick="tog('${id}')">` +
       (showGame? `<td class="l">${esc(r.game)}${r.div?'<span class="tag t-div">DIV</span>':''}</td>`:'') +
-      `<td class="l">${esc(r.pick)}</td><td>${r.line==null?'—':r.line}</td><td>${odds(r.odds)}</td><td>${pct(r.breakeven)}</td><td>${pct(r.model)}</td><td>${ed}</td>` +
+      `<td class="l">${esc(r.pick)}</td><td>${r.line==null?'—':r.line}</td><td>${odds(r.odds)}${r.book?`<div class="mut" style="font-size:11px">${esc(r.book)}</div>`:''}</td><td>${pct(r.breakeven)}</td><td>${pct(r.model)}</td><td>${ed}</td>` +
       `<td>${esc(r.band)} ${r.proven?'✅':'❌'}</td><td>${statusTag(r.status)}</td><td>${money(k.stake)}</td>` +
       `<td><button class="add ${inP?'on':''}" ${r.odds==null||!D.legs[r.leg]?'disabled':''} onclick="event.stopPropagation();addLeg('${r.leg}')">${inP?'✓':'+'}</button></td></tr>` +
       `<tr class="det" id="${id}" style="display:none"><td colspan="${showGame?11:10}">` +
@@ -155,7 +165,7 @@ function gameCard(g){
    `<div class="mut">${esc(g.kickoff)}</div></div><div class="mut">${fm}${ft}</div><div class="mut">${wx}</div>` +
    `<ul class="notes">${g.qb_notes.map(x=>`<li class="q">${esc(x)}</li>`).join('')}${g.inj_notes.map(x=>`<li>${esc(x)}</li>`).join('')}` +
    `${g.warnings.map(x=>`<li class="w">⚠ ${esc(x)}</li>`).join('')}</ul>` +
-   (sides.length? `<div class="tw"><table><tr><th class="l">Pick</th><th>Line</th><th>Odds</th><th>Break-even</th><th>Model</th><th>Edge (pts)</th><th>Band</th><th>Status</th><th>Stake</th><th>Parlay</th></tr>${sideRows(sides,false)}</table></div>`
+   (sides.length? `<div class="tw"><table><tr><th class="l">Pick</th><th>Line</th><th>Best odds</th><th>Break-even</th><th>Model</th><th>Edge (pts)</th><th>Band</th><th>Status</th><th>Stake</th><th>Parlay</th></tr>${sideRows(sides,false)}</table></div>`
                  : '<div class="mut">No flagged sides in this game.</div>') + `</div>`;
 }
 
@@ -165,6 +175,9 @@ function render(){
   h += S.games_edge ? `<div class="banner good">GAMES: validation passed — flagged, data-complete sides are shown as BETS.</div>` :
     `<div class="banner bad">NO EDGE FOUND. In the 2019-2025 backtest this model did not beat the closing line: only ${g2.bets} flagged bets (300+ needed) and it was no more accurate than the market (Brier ${bt.games_brier.model_brier.toFixed(4)} vs market ${bt.games_brier.market_brier.toFixed(4)}). Everything flagged below is a LEAN, not a bet, and gets a $0 stake.</div>`;
   h += `<div class="banner info">PROPS are leans only until 300+ logged prop picks show positive closing-line value (now ${S.gate_live_props.bets}). Free data has no historical prop prices, so props are proven calibrated but not proven profitable.</div>`;
+  h += `<div class="bl"><b>The bottom line, in plain English</b>${S.bottom_line.map(x=>`<p>${esc(x)}</p>`).join('')}</div>`;
+  (S.api_notes||[]).forEach(n=>{ h += `<div class="banner warnb">⚠ ${esc(n)}</div>`; });
+  h += howTo() + slipsHtml();
   if (!S.live) h += `<div class="banner warnb">No live sportsbook prices (add your Odds API key to the .env file). Every flagged side is marked TO VERIFY and excluded, and props can't be priced.</div>`;
   if (!S.injury_report) h += `<div class="banner warnb">This week's injury report isn't published yet — flagged sides are TO VERIFY.</div>`;
   h += `<div class="controls"><label>Bankroll $ <input type="number" id="bank" value="${st.bank}" min="0" step="50"></label>` +
@@ -183,7 +196,7 @@ function render(){
   props.sort((a,b)=>b.edge-a.edge);
   h += `<h2>Player props</h2>`;
   if (props.length) {
-    h += `<div class="tw"><table><tr><th class="l">Game</th><th class="l">Pick</th><th>Line</th><th>Odds</th><th>Break-even</th><th>Model</th><th>Edge (pts)</th><th>Band</th><th>Status</th><th>Stake</th><th>Parlay</th></tr>${sideRows(props.slice(0,250),true)}</table></div>`;
+    h += `<div class="tw"><table><tr><th class="l">Game</th><th class="l">Pick</th><th>Line</th><th>Best odds</th><th>Break-even</th><th>Model</th><th>Edge (pts)</th><th>Band</th><th>Status</th><th>Stake</th><th>Parlay</th></tr>${sideRows(props.slice(0,250),true)}</table></div>`;
   } else h += `<p class="mut">No priced props: ${S.live? 'no prop lines were posted for these players.' : 'no live odds (no Odds API key).'} No lines were guessed.</p>`;
   if (D.most_pass_yds.length) {
     h += `<h3>Most passing yards in the game (QB vs QB, same simulations)</h3><div class="tw"><table><tr><th class="l">Game</th><th class="l">QB</th><th>Chance</th><th class="l">QB</th><th>Chance</th></tr>` +
@@ -192,8 +205,12 @@ function render(){
   }
   const mp = D.missing_props.filter(p=>!(st.hideDiv && p.div));
   if (mp.length) {
-    h += `<details><summary>${mp.length} player projections skipped (no posted line)</summary><div class="tw"><table><tr><th class="l">Game</th><th class="l">Player</th><th class="l">Stat</th><th>Median</th><th>10th pct</th><th>90th pct</th><th class="l">Why skipped</th></tr>` +
-      mp.map(p=>`<tr><td class="l">${esc(p.game)}</td><td class="l">${esc(p.player)} (${p.pos})</td><td class="l">${p.stat.replace('_',' ')}</td><td>${p.stat==='anytime_td'?pct(p.proj_mean):p.proj_median.toFixed(p.stat==='receptions'?1:0)}</td><td>${p.stat==='anytime_td'?'':p.p10.toFixed(0)}</td><td>${p.stat==='anytime_td'?'':p.p90.toFixed(0)}</td><td class="l mut">${esc(p.reason)}</td></tr>`).join('') + `</table></div></details>`;
+    h += `<details><summary>${mp.filter(p=>p.stat!=='anytime_td').length} yardage/reception projections skipped (no posted line)</summary><div class="tw"><table><tr><th class="l">Game</th><th class="l">Player</th><th class="l">Stat</th><th>Median</th><th>10th pct</th><th>90th pct</th><th class="l">Why skipped</th></tr>` +
+      mp.filter(p=>p.stat!=='anytime_td').map(p=>`<tr><td class="l">${esc(p.game)}</td><td class="l">${esc(p.player)} (${p.pos})</td><td class="l">${p.stat.replace('_',' ')}</td><td>${p.proj_median.toFixed(p.stat==='receptions'?1:0)}</td><td>${p.p10.toFixed(0)}</td><td>${p.p90.toFixed(0)}</td><td class="l mut">${esc(p.reason)}</td></tr>`).join('') + `</table></div></details>`;
+    const sc = mp.filter(p=>p.stat==='anytime_td').sort((a,b)=>b.p_anytime-a.p_anytime);
+    if (sc.length) h += `<details><summary>Scoring projections: anytime / first / 2+ TDs (${sc.length} players, no posted line — skipped)</summary><div class="tw"><table><tr><th class="l">Game</th><th class="l">Player</th><th>Anytime TD</th><th>First TD</th><th>2+ TDs</th><th>Fair price (anytime)</th></tr>` +
+      sc.map(p=>`<tr><td class="l">${esc(p.game)}</td><td class="l">${esc(p.player)} (${p.pos})</td><td>${pct(p.p_anytime)}</td><td>${pct(p.p_first)}</td><td>${pct(p.p_two)}</td><td>${odds(p.p_anytime>=0.5? -100*p.p_anytime/(1-p.p_anytime) : 100*(1-p.p_anytime)/p.p_anytime)}</td></tr>`).join('') +
+      `</table></div><p class="mut">"Fair price" = the odds where the model's chance and the price break even. A book paying MORE than this (e.g. +200 when fair is +150) is the direction of value, once the model is proven.</p></details>`;
   }
   h += trackerHtml() + validationHtml();
   $('#app').innerHTML = h;
@@ -202,6 +219,35 @@ function render(){
   $('#onlyflag').onchange = e=>{ st.onlyFlag = e.target.checked; localStorage.setItem('nfl_onlyflag', st.onlyFlag?'1':'0'); render(); };
   parlay();
 }
+
+function howTo(){
+  return `<details class="card"><summary><b>How to read this page (plain English)</b></summary>
+  <p><b>Break-even</b>: how often a bet has to win just to not lose money at that price. −110 needs 52.4%. +200 needs 33.3%.</p>
+  <p><b>Model</b>: how often our model thinks it wins. <b>Edge</b> = model minus break-even. +5 means the model thinks it wins 5 more times per 100 than the price needs.</p>
+  <p><b>Status</b>: PASS = doesn't meet your rules. LEAN = meets your rules but the model isn't proven yet, so $0. BET / STRONG = only once the model proves itself. TO VERIFY = something couldn't be checked (price, injuries, weather), so it's left out.</p>
+  <p><b>Band ✅/❌</b>: whether picks at that confidence level actually came true about as often as predicted in testing.</p>
+  <p><b>Best odds</b>: the better price between ${esc((S.books||[]).join(' and '))} for that exact line. Always check the app before betting; prices move.</p>
+  <p><b>Slips</b>: Safest / Moderate / Risky combinations from different games, priced at one book (a slip has to be placed at one book).</p></details>`;
+}
+
+function slipsHtml(){
+  let h = `<h2>Slip ideas: Safest · Moderate · Risky</h2><p class="mut">Built from legs that clear your rules (edge +3 or more and at least 55%; the Risky slip allows one long shot). Each leg is from a different game so the book pays a normal parlay. ${S.games_edge? '' : '<b>The model is not proven, so the suggested stake is $0. These are ideas, not advice to bet.</b>'}</p><div class="slips">`;
+  (D.slips||[]).forEach((s,i)=>{
+    if (s.empty){ h += `<div class="slip ${s.tier}"><h3>${s.tier}</h3><div class="mut">${esc(s.plain)}</div><p>${esc(s.why)}</p></div>`; return; }
+    const tenX = Math.round(s.p_all*10), profit = s.payout-10;
+    const oneIn = s.p_all>0? Math.round(1/s.p_all) : 0;
+    h += `<div class="slip ${s.tier}"><h3>${s.tier} — ${esc(s.book)}</h3><div class="mut">${esc(s.plain)}</div><ol>` +
+      s.legs.map(l=>`<li><b>${esc(l.pick)}</b> (${odds(l.odds)}) · <span class="mut">${esc(l.game)} · model ${pct(l.model)}</span><br><span class="mut">Why: ${esc(l.reason)}</span></li>`).join('') +
+      `</ol><div class="big">Hits about <b>${tenX>=1? tenX+' in 10' : '1 in '+oneIn}</b> times (${pct(s.p_all)}).</div>` +
+      `<div class="big">$10 pays <b>${money(s.payout)}</b> back (${money(profit)} profit) at ${esc(s.book)}.</div>` +
+      `<div class="big">Model's average result: <b class="${s.ev>0?'pos':'neg'}">${s.ev>=0?'+':''}${money(s.ev)}</b> per $10.</div>` +
+      `<div class="mut">Plain truth: ${s.p_all>=0.5? 'This loses about '+(10-tenX)+' times in 10 — "safest" still loses.' : 'Most weeks this loses the whole stake.'} ` +
+      `${S.games_edge? '' : 'The model has no proven edge, so the suggested stake is $0. If you play it for fun, your cap is 1% of bankroll ('+money(st.bank*S.parlay_cap)+').'}</div>` +
+      `<p><button class="add" onclick="loadSlip(${i})">Open in parlay builder</button></p></div>`;
+  });
+  return h + `</div>`;
+}
+function loadSlip(i){ const s = D.slips[i]; st.legs = s.legs.map(l=>l.leg); const k = (S.book_keys||[])[(S.books||[]).indexOf(s.book)]; if (k) st.book = k; st.pOpen = true; render(); }
 
 function trackerHtml(){
   const T = D.tracker || [];
@@ -232,10 +278,16 @@ function validationHtml(){
     `<p class="mut">Gate 2 (beat the closing number): ${b.games_gate2.bets} flagged bets, ${(b.games_gate2.beat_close*100).toFixed(1)} pts better than the closing no-vig price ± ${(b.games_gate2.std_error*100).toFixed(1)}. Needs 300+ bets → ${b.games_gate2.edge_found?'PASS':'NO EDGE FOUND'}.</p>` +
     `<h3>Game calibration</h3>${cal(b.games_calibration)}${D.charts.games?`<img src="${D.charts.games}" alt="game calibration chart">`:''}` +
     `<h3>Prop calibration (proxy lines)</h3>${cal(b.props_calibration)}${D.charts.props?`<img src="${D.charts.props}" alt="prop calibration chart">`:''}` +
+    (b.props_scoring_calibration? `<h3>Scoring props calibration (anytime / first / 2+ TDs)</h3>${cal(b.props_scoring_calibration)}` : '') +
     `<h3>Props — Brier vs baselines (lower is better)</h3><div class="tw"><table><tr><th class="l">Stat</th><th>Props</th><th>Model</th><th>Naive (recent games)</th><th>Coin flip</th></tr>${ps}</table></div></details>`;
 }
 
 // ---------------- parlay builder
+function bookPicker(){
+  if (!(S.book_keys||[]).length || !S.live) return `<div class="mut">Prices: nflverse consensus (no live book prices) — TO VERIFY.</div>`;
+  return `<div style="margin:6px 0">Price this slip at: <select id="pbook">${S.book_keys.map(k=>`<option value="${k}" ${k===st.book?'selected':''}>${esc(BOOKNAME(k))}</option>`).join('')}</select> <span class="mut">(a parlay has to be placed at one book)</span></div>`;
+}
+function wireBook(){ const e = $('#pbook'); if (e) e.onchange = ev=>{ st.book = ev.target.value; setTimeout(parlay); }; }
 const BITS = {};
 function bitsOf(b64){ if (BITS[b64]) return BITS[b64]; const s = atob(b64), a = new Uint8Array(s.length); for (let i=0;i<s.length;i++) a[i]=s.charCodeAt(i); return BITS[b64]=a; }
 const bit = (a,i) => (a[i>>3] >> (7-(i&7))) & 1;
@@ -244,25 +296,29 @@ function addLeg(id){ const i = st.legs.indexOf(id); if (i>=0) st.legs.splice(i,1
 function parlay(){
   const box = $('#pbox');
   if (!st.legs.length){ box.innerHTML = `<div class="mut">Parlay builder: tap <b>+</b> on any priced row to add a leg.</div>`; return; }
-  const legs = st.legs.map(id=>({id, ...D.legs[id], W:bitsOf(D.legs[id].w), P:bitsOf(D.legs[id].p)}));
+  const allLegs = st.legs.map(id=>({id, ...D.legs[id], W:bitsOf(D.legs[id].w), P:bitsOf(D.legs[id].p)}));
+  allLegs.forEach(l=>{ l.o = legOdds(l); });
+  const missing = allLegs.filter(l=>l.o==null), legs = allLegs.filter(l=>l.o!=null);
+  if (!legs.length){ box.innerHTML = bookPicker() + `<div class="mut">None of these legs are offered at ${esc(BOOKNAME(st.book))} at this line. <button class="add" onclick="st.legs=[];render()">Clear</button></div>`; wireBook(); return; }
   const N = S.parlay_sims, stake = st.stake, boost = st.boost/100;
   let allWin=0, noLoss=0, ev=0; const marg = legs.map(()=>0);
   for (let i=0;i<N;i++){
     let lost=false, d=1, any=false;
-    legs.forEach((l,j)=>{ const w=bit(l.W,i), p=bit(l.P,i); if (w) marg[j]++; if (lost) return; if (!w && !p){ lost=true; return; } if (w){ d*=dec(l.odds); any=true; } });
+    legs.forEach((l,j)=>{ const w=bit(l.W,i), p=bit(l.P,i); if (w) marg[j]++; if (lost) return; if (!w && !p){ lost=true; return; } if (w){ d*=dec(l.o); any=true; } });
     if (lost) ev -= stake; else if (any){ noLoss++; ev += stake*(d-1)*(1+boost);}
     let aw=true; legs.forEach(l=>{ if(!bit(l.W,i)) aw=false; }); if (aw) allWin++;
   }
   const pAll = allWin/N, pCash = noLoss/N, indep = marg.reduce((a,m)=>a*m/N,1);
-  const D_ = legs.reduce((a,l)=>a*dec(l.odds),1), profitMult = (D_-1)*(1+boost);
+  const D_ = legs.reduce((a,l)=>a*dec(l.o),1), profitMult = (D_-1)*(1+boost);
   const payout = stake*(1+profitMult), evd = ev/N, be = 1/(1+profitMult);
   const games = new Set(legs.map(l=>l.game)), sameGame = games.size < legs.length;
-  const statuses = st.legs.map(id=>{ for (const g of D.games) for (const s of g.sides) if (s.leg===id) return s.status; for (const p of D.props) if (p.leg===id) return p.status; return 'PASS'; });
+  const statuses = legs.map(l=>l.id).map(id=>{ for (const g of D.games) for (const s of g.sides) if (s.leg===id) return s.status; for (const p of D.props) if (p.leg===id) return p.status; return 'PASS'; });
   const allValid = statuses.every(s=>ACTIVE.includes(s));
   const q = 1-pAll, full = (profitMult*pAll - q)/profitMult, quarter = Math.max(0, full*S.kelly_fraction), capped = Math.min(quarter, S.parlay_cap);
   const sugg = allValid && evd>0 ? capped*st.bank : 0;
   box.innerHTML = `<details id="pdet" ${st.pOpen?'open':''}><summary>Parlay: ${legs.length} leg${legs.length>1?'s':''} · true chance ${pct(pAll)} · EV ${money(evd)}${sameGame?' · same-game correlation included':''} <span class="mut">(tap to ${st.pOpen?'close':'open'})</span></summary>` +
-    legs.map((l,j)=>`<div class="leg"><span>${esc(l.label)} <span class="mut">model ${pct(marg[j]/N)} · ${statusTag(statuses[j])}</span></span><button class="x" onclick="addLeg('${l.id}')">✕</button></div>`).join('') +
+    bookPicker() + legs.map((l,j)=>`<div class="leg"><span>${esc(l.label)} (${odds(l.o)}) <span class="mut">model ${pct(marg[j]/N)} · ${statusTag(statuses[j])}</span></span><button class="x" onclick="addLeg('${l.id}')">✕</button></div>`).join('') +
+    missing.map(l=>`<div class="leg w"><span>⚠ ${esc(l.label)}: not offered at ${esc(BOOKNAME(st.book))} at this line — left out</span><button class="x" onclick="addLeg('${l.id}')">✕</button></div>`).join('') +
     `<div class="controls" style="position:static;margin-top:8px"><label>Stake $ <input type="number" id="pstake" value="${stake}" min="0" step="5"></label>` +
     `<label>Profit boost % <input type="number" id="pboost" value="${st.boost}" min="0" step="5"></label><button class="add" onclick="st.legs=[];render()">Clear</button></div>` +
     `<div class="grid"><div class="kpi"><b>${pct(pAll)}</b><span>true chance all legs win</span></div><div class="kpi"><b>${pct(indep)}</b><span>if legs were independent (wrong for same game)</span></div>` +
@@ -271,12 +327,14 @@ function parlay(){
     `<div class="kpi"><b>${pct(be)}</b><span>break-even chance</span></div><div class="kpi"><b class="${evd>0?'pos':'neg'}">${money(evd)}</b><span>expected value on ${money(stake)}</span></div>` +
     `<div class="kpi"><b>${money(sugg)}</b><span>suggested stake (¼-Kelly, max 1%)</span></div></div>` +
     `<details><summary class="mut">Show the parlay math</summary><ul class="mut">` +
-    `<li>Decimal odds multiply: ${legs.map(l=>dec(l.odds).toFixed(3)).join(' × ')} = ${D_.toFixed(3)}. Profit per $1 = ${(D_-1).toFixed(3)}${boost?`; with a ${st.boost}% profit boost: ${(D_-1).toFixed(3)} × ${(1+boost).toFixed(2)} = ${profitMult.toFixed(3)}`:''}.</li>` +
+    `<li>Decimal odds multiply: ${legs.map(l=>dec(l.o).toFixed(3)).join(' × ')} = ${D_.toFixed(3)}. Profit per $1 = ${(D_-1).toFixed(3)}${boost?`; with a ${st.boost}% profit boost: ${(D_-1).toFixed(3)} × ${(1+boost).toFixed(2)} = ${profitMult.toFixed(3)}`:''}.</li>` +
     `<li>Payout = ${money(stake)} × (1 + ${profitMult.toFixed(3)}) = ${money(payout)}. Break-even = 1/(1 + ${profitMult.toFixed(3)}) = ${pct(be,2)}.</li>` +
+    (sameGame? `<li><b>Same-game legs:</b> ${esc(BOOKNAME(st.book))} prices same-game parlays with its own correlation adjustment, usually LOWER than multiplying the odds. Check the payout in the app; if it's lower, the real break-even is higher than shown.</li>` : '') +
     `<li>True chance: in ${N.toLocaleString()} simulated games, all legs won together ${allWin.toLocaleString()} times = ${pct(pAll,2)}; with pushes counted as dropped legs the ticket cashes ${pct(pCash,2)}. Same-game legs come from the same simulated game, so they move together.</li>` +
     `<li>Expected value = average result over every simulation (lose ${money(stake)}, push $0, or win the boosted profit; pushed legs drop out) = ${money(evd)} (${(evd/stake*100).toFixed(1)}% of stake).</li>` +
     `<li>Kelly: full = (b·p − q)/b = (${profitMult.toFixed(3)}×${pAll.toFixed(4)} − ${q.toFixed(4)})/${profitMult.toFixed(3)} = ${(full*100).toFixed(2)}%; ¼ = ${(quarter*100).toFixed(2)}%; cap 1% → ${(capped*100).toFixed(2)}% of $${st.bank}. ` +
     `${allValid? (evd>0? '' : 'EV is negative → $0.') : 'Stake $0: at least one leg is not a validated BET.'}</li></ul></details></details>`;
+  wireBook();
   $('#pdet').ontoggle = e=>{ if (st.pOpen !== e.target.open){ st.pOpen = e.target.open; parlay(); } };
   $('#pstake').onchange = e=>{ const v = Math.max(0,+e.target.value||0); if (v===st.stake) return; st.stake = v; setTimeout(parlay); };
   $('#pboost').onchange = e=>{ const v = Math.max(0,+e.target.value||0); if (v===st.boost) return; st.boost = v; setTimeout(parlay); };

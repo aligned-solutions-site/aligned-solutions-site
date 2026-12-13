@@ -74,10 +74,15 @@ ODDS_TEAM_NAMES = {
     "Seattle Seahawks": "SEA", "Tampa Bay Buccaneers": "TB", "Tennessee Titans": "TEN", "Washington Commanders": "WAS",
 }
 
+# The Odds API market key -> our stat name. "td_count" is the "player touchdowns over/under" market (1.5 = 2+ TDs).
 PROP_MARKETS = {
     "player_pass_yds": "passing_yards",
     "player_rush_yds": "rushing_yards",
     "player_reception_yds": "receiving_yards",
     "player_receptions": "receptions",
     "player_anytime_td": "anytime_td",
+    "player_1st_td": "first_td",
+    "player_tds_over": "td_count",
 }
+DEFAULT_BOOKS = ["fanduel", "fanatics"]      # The Odds API bookmaker keys; change in .env with ODDS_BOOKMAKERS
+BOOK_NAMES = {"fanduel": "FanDuel", "fanatics": "Fanatics", "draftkings": "DraftKings", "betmgm": "BetMGM"}

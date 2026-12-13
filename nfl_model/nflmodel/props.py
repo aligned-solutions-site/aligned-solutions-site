@@ -98,6 +98,11 @@ class LeagueParams:
         tds = rec3["pass_tds"] + rec3["rush_tds"]
         self.td_per_pt = float(tds.sum() / rec3["points"].clip(lower=0).sum())
         self.pass_td_share = float(rec3["pass_tds"].sum() / tds.sum())
+        # defensive + special-teams TDs per team-game (last 3 seasons, from play-by-play)
+        p3 = pbp[(pbp["season"] < before_season) & (pbp["season"] >= before_season - 3)]
+        all_td = p3[p3["touchdown"].eq(1) & ~p3["two_point_attempt"].eq(1)]
+        off_td = all_td[all_td["pass_touchdown"].eq(1) | all_td["rush_touchdown"].eq(1)]
+        self.dst_td_per_team = float((len(all_td) - len(off_td)) / max(2 * p3["game_id"].nunique(), 1))
         # position lookup
         pos = pw.groupby("player_id")["position"].agg(lambda x: x.mode().iat[0])
         # per-play distributions and league means use the last 3 seasons so they track today's game
@@ -217,6 +222,7 @@ def simulate_game(ctx, lp, mdist, tdist, n=N_SIMS, seed=0):
     exp_m = {"home": ctx["final_margin"], "away": -ctx["final_margin"]}
     sim_m = {"home": margin, "away": -margin}
     out = {}
+    td_cols, td_ids = [], []
     windy = ctx.get("wind", 0) > WIND_THRESHOLD_MPH
     for side, opp in [("home", "away"), ("away", "home")]:
         prof = ctx[f"{side}_profiles"]
@@ -280,8 +286,24 @@ def simulate_game(ctx, lp, mdist, tdist, n=N_SIMS, seed=0):
         pc = np.append(rz_c, max(1 - rz_c.sum(), 0.0))
         rec_td = rng.multinomial(n_pass, pt / pt.sum())
         rush_td = rng.multinomial(n_rush, pc / pc.sum())
+        cnt = rec_td + rush_td                                  # (n, players + "other")
         for j, pid in enumerate(prof.index):
-            out.setdefault(pid, {})["anytime_td"] = ((rec_td[:, j] + rush_td[:, j]) > 0).astype(float)
+            out.setdefault(pid, {})["anytime_td"] = (cnt[:, j] > 0).astype(float)
+            out[pid]["td_count"] = cnt[:, j].astype(float)
+        # defensive / special-teams TDs (count toward "first TD" markets, never to an offensive player)
+        dst = rng.poisson(lp.dst_td_per_team, n)
+        td_cols.append(np.column_stack([cnt, dst]))
+        td_ids.extend(list(prof.index) + [None, None])
+    # first TD of the game: TD order inside a game is treated as random, so each TD is equally likely to be first
+    if td_cols:
+        allc = np.hstack(td_cols)
+        tot_td = allc.sum(axis=1)
+        r = np.floor(rng.random(n) * np.maximum(tot_td, 1)).astype(int)
+        first_idx = np.argmax(np.cumsum(allc, axis=1) > r[:, None], axis=1)
+        first_idx = np.where(tot_td > 0, first_idx, -1)
+        for j, pid in enumerate(td_ids):
+            if pid is not None and pid in out:
+                out[pid]["first_td"] = (first_idx == j).astype(float)
     out["meta"] = {"margin": margin, "total": total}
     return out
 
