@@ -218,6 +218,12 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
     cut = week_index(season, week)
     recent = P.recency(pw, cut, season, "player_id")
     dfac = P.defense_factors(recent)
+    # Quick filter (Option 1): how many of his team's last 6 games did each player actually get the ball in?
+    _cur = pw[(pw["season"] == season) & (pw["widx"] < cut)].copy()
+    _cur["touch"] = _cur[["targets", "carries", "attempts"]].sum(axis=1) > 0
+    _last6 = _cur.groupby("team")["widx"].apply(lambda w: set(sorted(w.unique())[-6:]))
+    _cur = _cur[_cur.apply(lambda x: x["widx"] in _last6.get(x["team"], set()), axis=1) & _cur["touch"]]
+    role_games = _cur.groupby(["player_id", "team"]).size().to_dict()
     rost = data.rosters_weekly([season], refresh=refresh)
     rost = rost[(rost["week"] == rost["week"].max()) & (rost["status"] == "ACT")]
     out_ids = set(inj_wk[inj_wk["report_status"].isin(["Out", "Doubtful"])]["gsis_id"])
@@ -395,13 +401,24 @@ def run(week=None, refresh=True, n_sims=N_SIMS, now=None):
                         status = ("STRONG" if strong else ("BET" if props_edge else "LEAN")) if flag else "PASS"
                         if flag and not inj_ok:
                             status = "TO VERIFY"
+                        # Quick filter: thin data, or model far from the book (usually means missing news)
+                        ng = role_games.get((pid, team), 0)
+                        mkt = fair if (fair is not None and not pd.isna(fair)) else be
+                        filt = None
+                        if ng < MIN_ROLE_GAMES:
+                            filt = f"Filtered out: only {ng} of {team}'s last 6 games with a real role (need {MIN_ROLE_GAMES})"
+                        elif abs(p - mkt) > MAX_GAP_VS_BOOK:
+                            filt = (f"Filtered out: model {p:.0%} vs book {mkt:.0%} is a {abs(p - mkt) * 100:.0f}-point gap "
+                                    f"(over {MAX_GAP_VS_BOOK * 100:.0f}) — the book likely knows something the model doesn't")
+                        if filt:
+                            status = "PASS"
                         k, full = kelly(p, odds, SINGLE_CAP)
                         prop_rows.append({**base, "leg": leg_id, "kind": "prop", "market": STAT_NAMES[stat], "pick": pick,
                                           "line": float(ln["line"]), "odds": float(odds), "breakeven": be,
                                           "fair": none_if_nan(fair), "model": p, "edge": edge, "band": band,
                                           "proven": proven, "status": status,
                                           "kelly": k if status in ("BET", "STRONG") else 0.0, "kelly_if_valid": k,
-                                          "kelly_full": full, "reasons": reasons, "book": BOOK_NAMES.get(bk, bk),
+                                          "kelly_full": full, "reasons": ([filt] if filt else []) + reasons, "filtered": filt, "book": BOOK_NAMES.get(bk, bk),
                                           "books": bks,
                                           "math": prop_math(stat, ln, side, p, p_push, odds, fair, n_sims, band, proven, bk, bks)})
         qbs = [pid for pid in sims if pid != "meta" and pid in names and names[pid][1] == "QB" and "passing_yards" in sims[pid]]
@@ -719,18 +736,23 @@ def slip_numbers(legs, masks, book, stake=10.0):
     return {"p_all": p_all, "payout": stake * total_dec, "ev": float(profit.mean()), "dec": total_dec}
 
 
+MIN_ROLE_GAMES = 3        # quick filter: games with a real role in his team's last 6
+MAX_GAP_VS_BOOK = 0.20    # quick filter: drop props where model and book disagree by more than 20 points
+
+
 def build_slips(rows, masks, books, n_sims, stake=10.0):
     """One slip per tier, legs from DIFFERENT games (so the book pays a normal parlay, no same-game repricing),
     every leg with positive edge at that book, data complete (not TO VERIFY). Shown only if the slip's average
     result is positive. Built separately for each of your books; the better one is shown."""
     out = []
+    n_games = len({r["leg"].split("|")[0] for r in rows})
     for t in TIERS:
         best = None
         for book in books:
             cands = []
             for r in rows:
                 o = (r.get("books") or {}).get(book)
-                if o is None or r["status"] == "TO VERIFY" or r["leg"] not in masks:
+                if o is None or r["status"] == "TO VERIFY" or r.get("filtered") or r["leg"] not in masks:
                     continue
                 edge = r["model"] - float(implied_prob(o))
                 if edge < 0.03:                       # your edge rule applies to every leg
@@ -763,8 +785,11 @@ def build_slips(rows, masks, books, n_sims, stake=10.0):
                                   "model": c["model"], "reason": (c["reasons"] or [""])[0], "status": c["status"]}
                                  for c in pick]}
         out.append(best or {"tier": t["name"], "plain": t["plain"], "empty": True,
-                            "why": ("No live FanDuel/Fanatics prices yet, so no slip can be priced."
-                                    if not books else "No combination of legs had a positive expected result at your books.")})
+                            "why": ("No live FanDuel/Fanatics prices yet, so no slip can be priced." if not books else
+                                    (f"Only {n_games} game(s) left, and this slip needs {t['legs']} legs from different games."
+                                     if n_games < t["legs"] else
+                                     "Not enough picks pass every rule (edge, minimum chance, real data) at your books this week. "
+                                     "That's the filter doing its job: no slip beats a bad slip."))})
     return out
 
 
